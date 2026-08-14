@@ -1,0 +1,212 @@
+name: Production – build + deploy (reusable)
+
+# Sdílený produkční deploy pro aplikace v typingo-com: postaví obraz, pushne ho
+# do registry, bumpne referenci v manifestech infrastruktury a uklidí staré tagy.
+#
+# Volající si drží jen trigger a vstupy:
+#
+#   name: Production
+#   on:
+#     release:
+#       types: [published]
+#   concurrency:
+#     group: production-release
+#     cancel-in-progress: false
+#   jobs:
+#     deploy:
+#       uses: typingo-com/workflows/.github/workflows/production.yml@v1
+#       with:
+#         image_name: stopky
+#       secrets:
+#         DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+#         INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
+#
+# Verzuj přes tag (`@v1`), nikdy `@main` — chyba tady jinak položí všechny
+# aplikace naráz.
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: 'Jméno obrazu v registry (např. stopky).'
+        required: true
+        type: string
+      registry:
+        description: 'Registry včetně namespace.'
+        required: false
+        type: string
+        default: registry.digitalocean.com/mesour
+      infra_repo:
+        description: 'Repo s manifesty, kde se bumpuje reference na obraz.'
+        required: false
+        type: string
+        default: typingo-com/infrastructure
+      infra_ref:
+        description: 'Branch v infra repu.'
+        required: false
+        type: string
+        default: main
+      dockerfile:
+        description: 'Cesta k Dockerfile v repu aplikace.'
+        required: false
+        type: string
+        default: .infrastructure/Dockerfile
+      build_target:
+        description: 'Cílový stage v Dockerfile.'
+        required: false
+        type: string
+        default: production
+      keep_tags:
+        description: 'Kolik verzovaných tagů nechat v registry.'
+        required: false
+        type: number
+        default: 3
+    secrets:
+      DIGITAL_OCEAN_TOKEN:
+        description: 'DO token — registry login i mazání tagů.'
+        required: true
+      INFRASTRUCTURE_REPO_PAT:
+        description: 'PAT se zápisem do infra repa.'
+        required: true
+
+jobs:
+  build:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    name: Production – build
+    outputs:
+      image_tag: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version from release tag
+        id: tag
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building production image with tag: $VERSION"
+
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      - name: Login to Docker Registry
+        run: doctl registry login -t ${{ secrets.DIGITAL_OCEAN_TOKEN }} --expiry-seconds 3600
+
+      - name: Build
+        run: |
+          IMAGE="${{ inputs.registry }}/${{ inputs.image_name }}"
+          # APP_VERSION se peče do obrazu, aby aplikace uměla říct, co běží
+          # (/healthz). Konfigurace se při rolloutu nemění, takže by lhala.
+          DOCKER_BUILDKIT=1 docker build . \
+            --file "${{ inputs.dockerfile }}" \
+            --build-arg APP_VERSION=${{ steps.tag.outputs.version }} \
+            --tag "$IMAGE:production" \
+            --tag "$IMAGE:${{ steps.tag.outputs.version }}" \
+            --target "${{ inputs.build_target }}"
+
+      - name: Push
+        run: |
+          IMAGE="${{ inputs.registry }}/${{ inputs.image_name }}"
+          docker push "$IMAGE:production"
+          docker push "$IMAGE:${{ steps.tag.outputs.version }}"
+
+  deploy:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    name: Production – deploy
+    needs: build
+    outputs:
+      referenced_tags: ${{ steps.bump.outputs.referenced_tags }}
+    steps:
+      - name: Checkout infrastructure repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.infra_repo }}
+          token: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
+          ref: ${{ inputs.infra_ref }}
+
+      - name: Update image tag
+        id: bump
+        run: |
+          IMAGE="${{ inputs.registry }}/${{ inputs.image_name }}"
+          TAG="${{ needs.build.outputs.image_tag }}"
+
+          # Cestu k manifestu NEHÁDEJ. Ve stopkách tu byla jedna napevno zadaná
+          # cesta s "TODO: ověř finální cestu"; když by manifest byl jinde,
+          # deploy tiše přepíše nepoužívaný soubor a hlásí zeleně.
+          mapfile -t FILES < <(grep -rl --include='*.yaml' --include='*.yml' "$IMAGE:" . || true)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::Obraz $IMAGE nereferencuje v ${{ inputs.infra_repo }} žádný manifest — deploy by nenasadil nic."
+            exit 1
+          fi
+          printf 'Bumpuji: %s\n' "${FILES[@]}"
+          sed -i -E "s#($IMAGE):[^[:space:]\"']+#\1:$TAG#g" "${FILES[@]}"
+
+          # Po přepisu nesmí zbýt reference na jinou verzi — připnutý starý tag
+          # je přesně to, co cleanup smaže a co pak nejde stáhnout.
+          if grep -rn --include='*.yaml' --include='*.yml' "$IMAGE:" . | grep -v "$IMAGE:$TAG"; then
+            echo "::error::Po přepisu zůstala reference na jinou verzi než $TAG."
+            exit 1
+          fi
+          echo "Všechny reference ukazují na $TAG:"
+          grep -rn --include='*.yaml' --include='*.yml' "$IMAGE:" .
+
+          # Tagy, na kterých cluster stojí — cleanup je nesmí smazat, ať jsou
+          # jakkoli staré (2026-08-14: smazaný tag zablokoval i reconcile).
+          REFERENCED=$(grep -rhoE "$IMAGE:[^[:space:]\"']+" . | sed "s|^$IMAGE:||" | sort -u | tr '\n' ' ')
+          echo "Referencované tagy: $REFERENCED"
+          echo "referenced_tags=$REFERENCED" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && echo "Manifesty už na téhle verzi jsou — nic ke commitu." && exit 0
+          git commit -m "chore(production): update ${{ inputs.image_name }} image to ${{ needs.build.outputs.image_tag }}"
+          git push
+
+  cleanup:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    name: Production – cleanup old tags
+    needs: [build, deploy]
+    env:
+      # Tagy, na které se odkazují manifesty v infrastruktuře. Nemažou se ani
+      # tehdy, když vypadnou z posledních N — smazat obraz, na kterém cluster
+      # stojí, znemožní i reconcile a rollback.
+      REFERENCED_TAGS: ${{ needs.deploy.outputs.referenced_tags }}
+    steps:
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      - name: Nech jen posledních ${{ inputs.keep_tags }} verzí
+        run: |
+          KEEP=${{ inputs.keep_tags }}
+          TAGS=$(doctl registry repository list-tags "${{ inputs.image_name }}" --output json | jq -r '.[].tag')
+
+          # Verzované tagy (v*) sestupně podle semver; ostatní (production,
+          # sha-…) zůstávají netknuté.
+          VERSION_TAGS=$(echo "$TAGS" | grep '^v' | sort -rV)
+
+          COUNT=0
+          for TAG in $VERSION_TAGS; do
+            COUNT=$((COUNT + 1))
+            case " $REFERENCED_TAGS " in
+              *" $TAG "*)
+                echo "Nechávám (odkazuje na něj manifest): $TAG"
+                continue
+                ;;
+            esac
+            if [ "$COUNT" -gt "$KEEP" ]; then
+              echo "Mažu starý tag: $TAG"
+              doctl registry repository delete-tag "${{ inputs.image_name }}" "$TAG" --force
+            else
+              echo "Nechávám: $TAG"
+            fi
+          done
+          echo "Cleanup hotový"
