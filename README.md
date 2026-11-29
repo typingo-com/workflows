@@ -40,6 +40,7 @@ jobs:
 | `dockerfile` | ne | `.infrastructure/Dockerfile` | cesta k Dockerfile |
 | `build_target` | ne | `production` | stage v Dockerfile |
 | `keep_tags` | ne | `3` | kolik verzovaných tagů nechat v registry |
+| `exclude_paths` | ne | `-staging/` | regex na cestu manifestu, který release nebumpuje (staging běží na buildu z `main`); prázdné = bumpnout vše |
 
 ### Secrets
 
