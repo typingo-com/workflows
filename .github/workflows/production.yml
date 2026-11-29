@@ -61,6 +61,11 @@ on:
         required: false
         type: number
         default: 3
+      exclude_paths:
+        description: 'Regex (ERE) na cestu manifestu, který se při produkčním release NEbumpuje. Výchozí přeskakuje staging (digitalocean/apps/<app>-staging/…) — ten nasazuje staging workflow z main. Prázdné = bumpnout vše.'
+        required: false
+        type: string
+        default: '-staging/'
     secrets:
       DIGITAL_OCEAN_TOKEN:
         description: 'DO token — registry login i mazání tagů.'
@@ -132,26 +137,39 @@ jobs:
         run: |
           IMAGE="${{ inputs.registry }}/${{ inputs.image_name }}"
           TAG="${{ needs.build.outputs.image_tag }}"
+          EXCLUDE="${{ inputs.exclude_paths }}"
 
           # Cestu k manifestu NEHÁDEJ. Ve stopkách tu byla jedna napevno zadaná
           # cesta s "TODO: ověř finální cestu"; když by manifest byl jinde,
           # deploy tiše přepíše nepoužívaný soubor a hlásí zeleně.
-          mapfile -t FILES < <(grep -rl --include='*.yaml' --include='*.yml' "$IMAGE:" . || true)
+          mapfile -t ALL < <(grep -rl --include='*.yaml' --include='*.yml' "$IMAGE:" . || true)
+          # Staging (a cokoli dalšího v exclude_paths) stojí na buildu z main a
+          # release na něj nesahá; jinak by po každém release běžel staging na
+          # produkční verzi, dokud ho nepřepíše další staging deploy.
+          FILES=()
+          for f in "${ALL[@]}"; do
+            if [ -n "$EXCLUDE" ] && [[ "$f" =~ $EXCLUDE ]]; then
+              echo "Přeskakuji (exclude_paths): $f"
+              continue
+            fi
+            FILES+=("$f")
+          done
           if [ ${#FILES[@]} -eq 0 ]; then
-            echo "::error::Obraz $IMAGE nereferencuje v ${{ inputs.infra_repo }} žádný manifest — deploy by nenasadil nic."
+            echo "::error::Obraz $IMAGE nereferencuje v ${{ inputs.infra_repo }} žádný produkční manifest (mimo exclude_paths '$EXCLUDE') — deploy by nenasadil nic."
             exit 1
           fi
           printf 'Bumpuji: %s\n' "${FILES[@]}"
           sed -i -E "s#($IMAGE):[^[:space:]\"']+#\1:$TAG#g" "${FILES[@]}"
 
-          # Po přepisu nesmí zbýt reference na jinou verzi — připnutý starý tag
-          # je přesně to, co cleanup smaže a co pak nejde stáhnout.
-          if grep -rn --include='*.yaml' --include='*.yml' "$IMAGE:" . | grep -v "$IMAGE:$TAG"; then
+          # Po přepisu nesmí v bumpnutých manifestech zbýt reference na jinou
+          # verzi — připnutý starý tag je přesně to, co cleanup smaže a co pak
+          # nejde stáhnout.
+          if grep -n "$IMAGE:" "${FILES[@]}" | grep -v "$IMAGE:$TAG"; then
             echo "::error::Po přepisu zůstala reference na jinou verzi než $TAG."
             exit 1
           fi
-          echo "Všechny reference ukazují na $TAG:"
-          grep -rn --include='*.yaml' --include='*.yml' "$IMAGE:" .
+          echo "Produkční reference ukazují na $TAG:"
+          grep -n "$IMAGE:" "${FILES[@]}"
 
           # Tagy, na kterých cluster stojí — cleanup je nesmí smazat, ať jsou
           # jakkoli staré (2026-08-14: smazaný tag zablokoval i reconcile).
