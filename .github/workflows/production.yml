@@ -14,14 +14,16 @@ name: Production – build + deploy (reusable)
 #     cancel-in-progress: false
 #   jobs:
 #     deploy:
-#       uses: typingo-com/workflows/.github/workflows/production.yml@v1
+#       uses: typingo-com/workflows/.github/workflows/production.yml@v2
 #       with:
 #         image_name: stopky
 #       secrets:
 #         DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
 #         INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
+#         # Jen aplikace s privátními composer balíčky:
+#         COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}
 #
-# Verzuj přes tag (`@v1`), nikdy `@main` — chyba tady jinak položí všechny
+# Verzuj přes tag (`@v2`), nikdy `@main` — chyba tady jinak položí všechny
 # aplikace naráz.
 
 on:
@@ -70,6 +72,9 @@ on:
       DIGITAL_OCEAN_TOKEN:
         description: 'DO token — registry login i mazání tagů.'
         required: true
+      COMPOSER_TOKEN:
+        description: 'GitHub token pro čtení privátních composer balíčků. Bez něj se staví jako dosud.'
+        required: false
       INFRASTRUCTURE_REPO_PAT:
         description: 'PAT se zápisem do infra repa.'
         required: true
@@ -100,11 +105,22 @@ jobs:
         run: doctl registry login -t ${{ secrets.DIGITAL_OCEAN_TOKEN }} --expiry-seconds 3600
 
       - name: Build
+        env:
+          COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}
         run: |
           IMAGE="${{ inputs.registry }}/${{ inputs.image_name }}"
           # APP_VERSION se peče do obrazu, aby aplikace uměla říct, co běží
           # (/healthz). Konfigurace se při rolloutu nemění, takže by lhala.
+          # Token jde do buildu jen jako BuildKit secret `composer_auth`, ne přes
+          # build-arg: ten by zůstal v historii obrazu. Bez tokenu musí být
+          # proměnná prázdná; JSON s prázdným tokenem by GitHub odmítl.
+          COMPOSER_AUTH=""
+          if [ -n "$COMPOSER_TOKEN" ]; then
+            COMPOSER_AUTH=$(printf '{"github-oauth":{"github.com":"%s"}}' "$COMPOSER_TOKEN")
+          fi
+          export COMPOSER_AUTH
           DOCKER_BUILDKIT=1 docker build . \
+            --secret id=composer_auth,env=COMPOSER_AUTH \
             --file "${{ inputs.dockerfile }}" \
             --build-arg APP_VERSION=${{ steps.tag.outputs.version }} \
             --tag "$IMAGE:production" \
