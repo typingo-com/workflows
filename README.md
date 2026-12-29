@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: typingo-com/workflows/.github/workflows/production.yml@v1
+    uses: typingo-com/workflows/.github/workflows/production.yml@v2
     with:
       image_name: stopky
     secrets:
@@ -51,6 +51,21 @@ jen to, co potřebuje.
 |---|---|
 | `DIGITAL_OCEAN_TOKEN` | login do registry a mazání starých tagů |
 | `INFRASTRUCTURE_REPO_PAT` | zápis do infra repa |
+| `COMPOSER_TOKEN` | nepovinný (od `v2`); čtení privátních composer balíčků při buildu |
+
+### Privátní composer balíčky
+
+Volající předá navíc `COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}` a Dockerfile
+si přihlášení připojí jen na dobu instalace:
+
+```dockerfile
+RUN --mount=type=secret,id=composer_auth \
+    export COMPOSER_AUTH="$(cat /run/secrets/composer_auth 2>/dev/null || true)"; \
+    composer install --no-dev --no-scripts --no-autoloader --prefer-dist --no-interaction
+```
+
+Token se nedostane do vrstev ani do historie obrazu. Aplikace bez privátních
+balíčků nemění nic: bez tokenu je secret prázdný.
 
 ### Co workflow předpokládá na straně aplikace
 
@@ -60,17 +75,46 @@ jen to, co potřebuje.
 - V infra repu existuje aspoň jeden manifest, který obraz referencuje. Když ne,
   deploy **selže** místo aby mlčky přepsal nepoužívaný soubor.
 
+## Akce pro CI bez Dockeru
+
+Composite akce pro PHP projekty, které v CI běží přímo na runneru (`shivammathur/setup-php`).
+
+| akce | vstupy | co dělá |
+|---|---|---|
+| `php-composer` | `composer-token` (nepovinný) | `composer install` s cache stažených archivů |
+| `upload-artifacts` | `log-dir` (povinný), `name` (výchozí `build-logs`) | uloží logy jako artefakt na 5 dní |
+
+```yaml
+- name: Composer
+  uses: typingo-com/workflows/.github/actions/php-composer@v2
+  with:
+    composer-token: ${{ secrets.COMPOSER_TOKEN }} # jen s privátními balíčky
+
+- name: Upload Artifacts
+  if: failure()
+  uses: typingo-com/workflows/.github/actions/upload-artifacts@v2
+  with:
+    log-dir: ./log
+```
+
+Token zná jen instalační krok, nezapisuje se na disk ani do cache. V matici dej
+každému jobu jiné `name`, jinak se artefakty přebijí.
+
 ## Verzování
 
 Volej na tag, ne na branch:
 
 ```yaml
-uses: typingo-com/workflows/.github/workflows/production.yml@v1   # ✅
+uses: typingo-com/workflows/.github/workflows/production.yml@v2   # ✅
 uses: typingo-com/workflows/.github/workflows/production.yml@main # ❌
 ```
 
 Chyba ve sdíleném workflow položí všechny aplikace naráz. Tag `v1` se posouvá
 vědomě, až je změna vyzkoušená na jedné aplikaci.
+
+- `v2`: `production.yml` má nepovinný secret `COMPOSER_TOKEN`, jinak je shodné
+  s `v1`; kdo privátní balíčky nemá, přecházet nemusí. Nové akce
+  `php-composer` a `upload-artifacts`.
 
 ## Proč to takhle vzniklo
 
