@@ -14,7 +14,7 @@ name: Production – build + deploy (reusable)
 #     cancel-in-progress: false
 #   jobs:
 #     deploy:
-#       uses: typingo-com/workflows/.github/workflows/production.yml@v2
+#       uses: typingo-com/workflows/.github/workflows/production.yml@v3
 #       with:
 #         image_name: stopky
 #       secrets:
@@ -22,8 +22,10 @@ name: Production – build + deploy (reusable)
 #         INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
 #         # Jen aplikace s privátními composer balíčky:
 #         COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}
+#         # Jen s `pentest_app` ve `with`:
+#         PENTEST_TOKEN: ${{ secrets.PENTEST_TOKEN }}
 #
-# Verzuj přes tag (`@v2`), nikdy `@main` — chyba tady jinak položí všechny
+# Verzuj přes tag (`@v3`), nikdy `@main` — chyba tady jinak položí všechny
 # aplikace naráz.
 
 on:
@@ -68,6 +70,11 @@ on:
         required: false
         type: string
         default: '-staging/'
+      pentest_app:
+        description: 'Slug aplikace v Pentestu. Prázdné = verze se nehlásí.'
+        required: false
+        type: string
+        default: ''
     secrets:
       DIGITAL_OCEAN_TOKEN:
         description: 'DO token — registry login i mazání tagů.'
@@ -78,6 +85,9 @@ on:
       INFRASTRUCTURE_REPO_PAT:
         description: 'PAT se zápisem do infra repa.'
         required: true
+      PENTEST_TOKEN:
+        description: 'Token Pentestu, který umí jen zapisovat verze.'
+        required: false
 
 jobs:
   build:
@@ -202,11 +212,39 @@ jobs:
           git commit -m "chore(production): update ${{ inputs.image_name }} image to ${{ needs.build.outputs.image_tag }}"
           git push
 
+  # Až po deployi: hlásí se, co se nasazuje, ne co se jen postavilo.
+  pentest:
+    if: inputs.pentest_app != ''
+    needs: [build, deploy]
+    timeout-minutes: 5
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    name: Production – verze do Pentestu
+    steps:
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      - name: Login to Docker Registry
+        run: doctl registry login --expiry-seconds 600
+
+      - uses: typingo-com/workflows/pentest-report@v3
+        with:
+          token: ${{ secrets.PENTEST_TOKEN }}
+          app: ${{ inputs.pentest_app }}
+          environment: production
+          version: ${{ needs.build.outputs.image_tag }}
+          image: ${{ inputs.registry }}/${{ inputs.image_name }}:${{ needs.build.outputs.image_tag }}
+
   cleanup:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     name: Production – cleanup old tags
-    needs: [build, deploy]
+    # Až po pentest: ten si obraz ještě stahuje. Když se hlášení přeskočí nebo
+    # nepovede, uklízí se stejně.
+    needs: [build, deploy, pentest]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
     env:
       # Tagy, na které se odkazují manifesty v infrastruktuře. Nemažou se ani
       # tehdy, když vypadnou z posledních N — smazat obraz, na kterém cluster

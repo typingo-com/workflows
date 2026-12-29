@@ -1,0 +1,274 @@
+name: Staging – build + deploy (reusable)
+
+# Sdílený staging deploy: postaví obrazy z commitu na `main`, pushne je do
+# registry pod SHA commitu, jedním commitem přepíše reference ve staging
+# manifestech infrastruktury a uklidí staré SHA tagy.
+#
+# Volající si drží jen trigger a vstupy:
+#
+#   name: Staging
+#   on:
+#     workflow_run:
+#       workflows: ["CI"]
+#       types: [completed]
+#       branches: [main]
+#     workflow_dispatch:
+#   concurrency:
+#     group: staging-deploy
+#     cancel-in-progress: false
+#   jobs:
+#     deploy:
+#       uses: typingo-com/workflows/.github/workflows/staging.yml@v3
+#       with:
+#         images: |
+#           [{"name": "stopky"}]
+#       secrets:
+#         DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+#         INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
+#         # Jen aplikace s privátními composer balíčky:
+#         COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}
+#         # Jen s `pentest_app` ve `with`:
+#         PENTEST_TOKEN: ${{ secrets.PENTEST_TOKEN }}
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: 'JSON pole obrazů: [{"name": "linka", "dockerfile": ".infrastructure/Dockerfile"}]. `dockerfile` je nepovinný.'
+        required: true
+        type: string
+      registry:
+        description: 'Registry včetně namespace.'
+        required: false
+        type: string
+        default: registry.digitalocean.com/mesour
+      infra_repo:
+        description: 'Repo s manifesty, kde se bumpuje reference na obraz.'
+        required: false
+        type: string
+        default: typingo-com/infrastructure
+      infra_ref:
+        description: 'Branch v infra repu.'
+        required: false
+        type: string
+        default: main
+      build_target:
+        description: 'Cílový stage v Dockerfile.'
+        required: false
+        type: string
+        default: production
+      include_paths:
+        description: 'Regex (ERE) na cestu manifestu, který se smí přepsat. Protějšek `exclude_paths` v production.yml.'
+        required: false
+        type: string
+        default: '-staging/'
+      keep_tags:
+        description: 'Kolik staging (SHA) tagů nechat v registry na každý obraz.'
+        required: false
+        type: number
+        default: 5
+      pentest_app:
+        description: 'Slug aplikace v Pentestu. Prázdné = verze se nehlásí.'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      DIGITAL_OCEAN_TOKEN:
+        description: 'DO token — registry login i mazání tagů.'
+        required: true
+      COMPOSER_TOKEN:
+        description: 'GitHub token pro čtení privátních composer balíčků. Bez něj se staví jako dosud.'
+        required: false
+      INFRASTRUCTURE_REPO_PAT:
+        description: 'PAT se zápisem do infra repa.'
+        required: true
+      PENTEST_TOKEN:
+        description: 'Token Pentestu, který umí jen zapisovat verze.'
+        required: false
+
+env:
+  # U workflow_run je github.sha poslední commit na main, ne ten, kterému CI
+  # prošlo.
+  TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+  REGISTRY: ${{ inputs.registry }}
+
+jobs:
+  build:
+    # Jen zelené CI a jen commit z tohohle repa: `branches: [main]` u volajícího
+    # pustí i pull request z větve `main` cizího forku, a tomu secrets nepatří.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    name: Staging – build ${{ matrix.image.name }}
+    strategy:
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    env:
+      NAME: ${{ matrix.image.name }}
+      DOCKERFILE: ${{ matrix.image.dockerfile || '.infrastructure/Dockerfile' }}
+      TARGET: ${{ inputs.build_target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      - name: Login to Docker Registry
+        run: doctl registry login --expiry-seconds 3600
+
+      - name: Build + push
+        env:
+          COMPOSER_TOKEN: ${{ secrets.COMPOSER_TOKEN }}
+        run: |
+          IMAGE="$REGISTRY/$NAME"
+          # Token jde do buildu jen jako BuildKit secret, stejně jako v production.yml.
+          # Bez tokenu musí být proměnná prázdná; JSON s prázdným tokenem by GitHub odmítl.
+          COMPOSER_AUTH=""
+          if [ -n "$COMPOSER_TOKEN" ]; then
+            COMPOSER_AUTH=$(printf '{"github-oauth":{"github.com":"%s"}}' "$COMPOSER_TOKEN")
+          fi
+          export COMPOSER_AUTH
+          DOCKER_BUILDKIT=1 docker build . \
+            --secret id=composer_auth,env=COMPOSER_AUTH \
+            --file "$DOCKERFILE" \
+            --build-arg APP_VERSION="$TAG" \
+            --tag "$IMAGE:$TAG" \
+            --target "$TARGET"
+          docker push "$IMAGE:$TAG"
+
+  # Jeden commit pro všechny obrazy, ne jeden na obraz.
+  deploy:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    name: Staging – deploy
+    needs: build
+    outputs:
+      referenced: ${{ steps.bump.outputs.referenced }}
+    env:
+      IMAGES: ${{ inputs.images }}
+      INCLUDE: ${{ inputs.include_paths }}
+      INFRA_REPO: ${{ inputs.infra_repo }}
+      INFRA_REF: ${{ inputs.infra_ref }}
+      APP: ${{ github.event.repository.name }}
+    steps:
+      - name: Checkout infrastructure repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.infra_repo }}
+          token: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
+          ref: ${{ inputs.infra_ref }}
+
+      - name: Update image tags
+        id: bump
+        run: |
+          if [ -z "$INCLUDE" ]; then
+            echo "::error::include_paths je prázdné — staging by přepsal i produkční manifesty."
+            exit 1
+          fi
+          mapfile -t NAMES < <(jq -r '.[].name' <<< "$IMAGES")
+          for NAME in "${NAMES[@]}"; do
+            IMAGE="$REGISTRY/$NAME"
+            FILES=()
+            while IFS= read -r f; do
+              if [[ "$f" =~ $INCLUDE ]]; then FILES+=("$f"); fi
+            done < <(grep -rl --include='*.yaml' --include='*.yml' "$IMAGE:" . || true)
+            if [ ${#FILES[@]} -eq 0 ]; then
+              echo "::error::Obraz $IMAGE nereferencuje v $INFRA_REPO žádný staging manifest ('$INCLUDE') — deploy by nenasadil nic."
+              exit 1
+            fi
+            sed -i -E "s#($IMAGE):[^[:space:]\"']+#\1:$TAG#g" "${FILES[@]}"
+            grep -Hn "$IMAGE:" "${FILES[@]}"
+          done
+
+          # Tagy, na kterých něco stojí — cleanup je nesmí smazat.
+          REFERENCED=$(grep -rhoE "$REGISTRY/[^[:space:]\"']+:[^[:space:]\"']+" . | sort -u | tr '\n' ' ')
+          echo "referenced=$REFERENCED" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && echo "Staging už na téhle verzi je — nic ke commitu." && exit 0
+          git commit -m "chore(staging): update $APP to $TAG"
+          # Do infra repa pushuje víc aplikací: souběžný push se zopakuje nad
+          # novým stavem, konflikt skončí chybou.
+          for attempt in 1 2 3; do
+            git push origin "HEAD:$INFRA_REF" && exit 0
+            echo "Push neprošel (pokus $attempt), beru si nový stav."
+            git pull --rebase origin "$INFRA_REF"
+          done
+          exit 1
+
+  pentest:
+    if: inputs.pentest_app != ''
+    needs: [build, deploy]
+    timeout-minutes: 5
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    name: Staging – verze ${{ matrix.image.name }} do Pentestu
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    steps:
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      - name: Login to Docker Registry
+        run: doctl registry login --expiry-seconds 600
+
+      - uses: typingo-com/workflows/pentest-report@v3
+        with:
+          token: ${{ secrets.PENTEST_TOKEN }}
+          app: ${{ inputs.pentest_app }}
+          environment: staging
+          version: ${{ env.TAG }}
+          image: ${{ inputs.registry }}/${{ matrix.image.name }}:${{ env.TAG }}
+
+  cleanup:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    name: Staging – cleanup old tags of ${{ matrix.image.name }}
+    # Až po pentest: ten si obraz ještě stahuje. Když se hlášení přeskočí nebo
+    # nepovede, uklízí se stejně.
+    needs: [build, deploy, pentest]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
+    strategy:
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    env:
+      NAME: ${{ matrix.image.name }}
+      KEEP: ${{ inputs.keep_tags }}
+      REFERENCED: ${{ needs.deploy.outputs.referenced }}
+    steps:
+      - name: Install doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+      # Jen SHA tagy (40 hex znaků). Verzované v* tagy a `production` patří
+      # produkčnímu workflow a tady se jich nikdo nedotkne.
+      - name: Nech jen poslední staging tagy
+        run: |
+          doctl registry repository list-tags "$NAME" --output json > tags.json
+          jq -r 'sort_by(.updated_at) | reverse | .[].tag | select(test("^[0-9a-f]{40}$"))' tags.json \
+            | tail -n +$((KEEP + 1)) > old-tags
+          while read -r OLD; do
+            case " $REFERENCED " in
+              *" $REGISTRY/$NAME:$OLD "*) echo "Nechávám (odkazuje na něj manifest): $OLD"; continue ;;
+            esac
+            echo "Mažu starý staging tag: $OLD"
+            doctl registry repository delete-tag "$NAME" "$OLD" --force
+          done < old-tags
+          echo "Cleanup hotový"
