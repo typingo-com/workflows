@@ -1,0 +1,17 @@
+name: Registry login
+description: Přihlásí Docker do DigitalOcean registry jen pro čtení a na hodinu, aby CI mohlo stáhnout společné obrazy.
+
+inputs:
+  token:
+    description: 'DigitalOcean token (secret DIGITAL_OCEAN_TOKEN).'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Token zná jen tenhle krok, na disk se nezapíše.
+    - name: Log in to the registry
+      shell: bash
+      env:
+        DO_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/login.sh"

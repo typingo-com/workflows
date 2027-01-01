@@ -109,6 +109,35 @@ Composite akce pro PHP projekty, které v CI běží přímo na runneru (`shivam
 Token zná jen instalační krok, nezapisuje se na disk ani do cache. V matici dej
 každému jobu jiné `name`, jinak se artefakty přebijí.
 
+## Akce pro CI v Dockeru
+
+Pro projekty, které v CI pouští `docker compose` a stojí na společných obrazech
+z [`typingo-com/docker`](https://github.com/typingo-com/docker).
+
+| akce | vstupy | co dělá |
+|---|---|---|
+| `registry-login` | `token` (povinný) | přihlásí Docker do DO registry jen pro čtení, na hodinu |
+| `compose-up` | `files` (výchozí `docker-compose.yml docker-compose.ci.yml`), `service` (výchozí `app`), `composer-token` (nepovinný) | `.env` z `.env.example`, start kontejnerů, `composer install` ve službě |
+
+```yaml
+- uses: actions/checkout@v4
+
+- uses: typingo-com/workflows/.github/actions/registry-login@v4
+  with:
+    token: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
+
+- uses: typingo-com/workflows/.github/actions/compose-up@v4
+  with:
+    composer-token: ${{ secrets.COMPOSER_TOKEN }} # jen s privátními balíčky
+
+- run: docker compose exec -T app composer run test
+```
+
+- Po `compose-up` stačí v dalších krocích `docker compose …` bez `-f`, soubory drží `COMPOSE_FILE`.
+- Na databázi se zvlášť nečeká. Služba aplikace proto musí mít u databáze `depends_on` s `condition: service_healthy`.
+- `docker compose down` na konci není potřeba, runner po jobu zaniká.
+- Hlavní DO token umí z registry i mazat, na disk runneru se proto nezapisuje. Nepřihlašuj se v CI přes `doctl`.
+
 ## `staging.yml` — staging z `main`
 
 Postaví obrazy z commitu, kterému prošlo CI, označí je jeho SHA, jedním commitem
@@ -285,6 +314,9 @@ nikdy neposouvají, ani `v1` a `v2`.
   Nové sdílené `staging.yml` a akce `pentest-report`. Starší tag nový vstup ani
   secret nezná a workflow by se vůbec nespustilo, proto na `@v3` přejdi ve stejné
   změně, ve které je přidáš.
+
+- `v4`: nové akce `registry-login` a `compose-up`. `production.yml`, `staging.yml` i `pentest-report` jsou shodné
+  s `v3`.
 
 ## Proč to takhle vzniklo
 
