@@ -1,0 +1,48 @@
+name: Compose up
+description: 'Připraví prostředí pro testy: .env, kontejnery z docker compose a composer install uvnitř.'
+
+inputs:
+  files:
+    description: 'Compose soubory oddělené mezerou.'
+    required: false
+    default: docker-compose.yml docker-compose.ci.yml
+  service:
+    description: 'Služba s aplikací, ve které se spustí composer install.'
+    required: false
+    default: app
+  composer-token:
+    description: 'GitHub token pro čtení privátních balíčků. Prázdný = instalují se jen veřejné.'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Create .env
+      shell: bash
+      run: '[ -f .env ] || [ ! -f .env.example ] || cp .env.example .env'
+
+    # COMPOSE_FILE platí i pro další kroky jobu, ty pak volají jen `docker compose exec …`.
+    - name: Start containers
+      shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+      run: |
+        echo "COMPOSE_FILE=${FILES// /:}" >> "$GITHUB_ENV"
+        COMPOSE_FILE="${FILES// /:}" docker compose up -d --build
+
+    # Token zná jen tenhle krok a jen v proměnné prostředí: ne v auth.json ani v GITHUB_ENV.
+    - name: Composer install
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        COMPOSER_TOKEN: ${{ inputs.composer-token }}
+      run: |
+        COMPOSER_AUTH=""
+        if [ -n "$COMPOSER_TOKEN" ]; then
+          echo "::add-mask::$COMPOSER_TOKEN"
+          COMPOSER_AUTH=$(printf '{"github-oauth":{"github.com":"%s"}}' "$COMPOSER_TOKEN")
+        fi
+        export COMPOSER_AUTH
+        unset COMPOSER_TOKEN
+        docker compose exec -T -e COMPOSER_AUTH "$SERVICE" composer install --no-interaction --no-progress --prefer-dist
