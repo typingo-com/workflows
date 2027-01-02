@@ -21,7 +21,7 @@ name: Staging – build + deploy (reusable)
 #       uses: typingo-com/workflows/.github/workflows/staging.yml@v3
 #       with:
 #         images: |
-#           [{"name": "stopky"}]
+#           [{"name": "my-app"}]
 #       secrets:
 #         DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
 #         INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
@@ -34,7 +34,7 @@ on:
   workflow_call:
     inputs:
       images:
-        description: 'JSON pole obrazů: [{"name": "linka", "dockerfile": ".infrastructure/Dockerfile"}]. `dockerfile` je nepovinný.'
+        description: 'JSON pole obrazů: [{"name": "my-app", "dockerfile": ".infrastructure/Dockerfile"}]. `dockerfile` je nepovinný.'
         required: true
         type: string
       registry:
