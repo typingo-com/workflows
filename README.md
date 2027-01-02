@@ -23,7 +23,7 @@ jobs:
   deploy:
     uses: typingo-com/workflows/.github/workflows/production.yml@v3
     with:
-      image_name: stopky
+      image_name: my-app
     secrets:
       DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
       INFRASTRUCTURE_REPO_PAT: ${{ secrets.INFRASTRUCTURE_REPO_PAT }}
@@ -33,7 +33,7 @@ jobs:
 
 | vstup | povinný | default | k čemu |
 |---|---|---|---|
-| `image_name` | ano | — | jméno obrazu v registry (`stopky`) |
+| `image_name` | ano | — | jméno obrazu v registry (`my-app`) |
 | `registry` | ne | `registry.digitalocean.com/mesour` | registry včetně namespace |
 | `infra_repo` | ne | `typingo-com/infrastructure` | repo s manifesty |
 | `infra_ref` | ne | `main` | branch v infra repu |
@@ -164,8 +164,8 @@ jobs:
     with:
       images: |
         [
-          {"name": "linka"},
-          {"name": "linka-gateway", "dockerfile": ".infrastructure/gateway.Dockerfile"}
+          {"name": "my-app"},
+          {"name": "my-app-gateway", "dockerfile": ".infrastructure/gateway.Dockerfile"}
         ]
     secrets:
       DIGITAL_OCEAN_TOKEN: ${{ secrets.DIGITAL_OCEAN_TOKEN }}
@@ -196,8 +196,8 @@ dostanou `pentest_app` a `PENTEST_TOKEN`. Obrazy jedné aplikace mají stejný s
 
 ```yaml
     with:
-      image_name: stopky
-      pentest_app: stopky
+      image_name: my-app
+      pentest_app: my-app
     secrets:
       PENTEST_TOKEN: ${{ secrets.PENTEST_TOKEN }}
 ```
@@ -320,17 +320,15 @@ nikdy neposouvají, ani `v1` a `v2`.
 
 ## Proč to takhle vzniklo
 
-Z incidentu 14. 8. 2026 ve stopkách: release prošel zeleně a produkce běžela
-tři vydání starý obraz. Sešly se dvě věci, které jsou tu obě opravené:
+Vydání může projít zeleně, a produkce přitom běží na starém obrazu. Workflow
+proto hlídá dvě věci:
 
-1. **`sed` mířil na jednu napevno zadanou cestu** k manifestu (v kódu u ní
-   visel `# TODO: ověř finální cestu`). Nově se hledají všechny manifesty
+1. **Cesta k manifestu není napevno.** Hledají se všechny manifesty
    s referencí na obraz a **nula nálezů deploy položí**; po přepisu se
    kontroluje, že nezbyla reference na jinou verzi.
-2. **Cleanup mazal tagy podle pořadí**, bez ohledu na to, jestli na ně něco
-   ukazuje. Smazal tag, na kterém cluster stál — a tím zablokoval nejen nasazení
-   nové verze, ale i reconcile a rollback té staré. Nově se referencované tagy
-   nemažou, ať jsou jakkoli staré.
+2. **Cleanup nemaže tagy, na které ukazuje manifest**, ať jsou jakkoli staré.
+   Smazaný tag, na kterém cluster stojí, zablokuje nasazení nové verze, reconcile
+   i rollback.
 
-Duplikace byla součást problému: tatáž vada leží v každé kopii zvlášť a nikdo
-neví, které jsou opravené. Proto tohle repo.
+Kdyby měla každá aplikace vlastní kopii, ležela by tatáž vada v každé zvlášť
+a nikdo by nevěděl, které jsou opravené. Proto tohle repo.
